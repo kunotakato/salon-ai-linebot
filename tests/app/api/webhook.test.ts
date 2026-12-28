@@ -20,12 +20,13 @@ import {
   sign,
   sleep,
   stickerEvent,
+  unsupportedMessageEvent,
   streamRequest,
   textEvent,
   webhookBody,
   webhookRequest,
 } from "../../helpers";
-import { STAFF_TEXT, UNAVAILABLE_TEXT } from "@/lib/answer/templates";
+import { NON_TEXT_TEXT, STAFF_TEXT, UNAVAILABLE_TEXT } from "@/lib/answer/templates";
 import { TEST_FAQS, approveAll } from "../../answer-fixtures";
 import { FakeSupabase, installFetchRouter, setSupabaseEnv } from "../../fake-supabase";
 
@@ -232,7 +233,7 @@ describe("イベント処理と返信", () => {
 
   it("E2/standby/replyToken なし/follow/mode なし → 返信しない", async () => {
     const events = [
-      stickerEvent(),
+      unsupportedMessageEvent(),
       textEvent("ダミー本文-standby", { mode: "standby" }),
       textEvent("ダミー本文-notoken", { replyToken: null }),
       followEvent(),
@@ -289,18 +290,20 @@ describe("イベント処理と返信", () => {
     expect(logsOf("catalog.loaded")).toMatchObject([{ catalogResult: "http" }]);
   });
 
-  it("E3: テキスト・スタンプ・テキスト → 2回返信、replyToken と回答が対応（受信文をそのまま返さない。②-D3）", async () => {
+  it("E3: テキスト・スタンプ・テキスト → 3回返信、replyToken と回答が対応（スタンプは定型案内。受信文をそのまま返さない。②-D3）", async () => {
     db.approvals = await approveAll();
     const fetchMock = mockReplyFetch();
     const a = textEvent(faqQ(0));
+    const s = stickerEvent();
     const b = textEvent(faqQ(4));
-    const res = await POST(webhookRequest(webhookBody([a, stickerEvent(), b])));
+    const res = await POST(webhookRequest(webhookBody([a, s, b])));
     expect(res.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    const sent = sentBodies(fetchMock).map((s) => [s.replyToken, s.messages[0].text]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const sent = sentBodies(fetchMock).map((x) => [x.replyToken, x.messages[0].text]);
     expect(sent).toEqual(
       expect.arrayContaining([
         [a.replyToken, faqA(0)],
+        [s.replyToken, NON_TEXT_TEXT],
         [b.replyToken, faqA(4)],
       ]),
     );
@@ -403,7 +406,7 @@ describe("上限（暫定値）", () => {
   });
 
   it("イベント上限：101件 → 100件だけ処理し、超過1件を集計ログに1行で記録", async () => {
-    const events = Array.from({ length: 101 }, () => stickerEvent());
+    const events = Array.from({ length: 101 }, () => unsupportedMessageEvent());
     const res = await POST(webhookRequest(webhookBody(events)));
     expect(res.status).toBe(200);
     expect(logsOf("webhook.received")).toMatchObject([{ count: 101 }]);
@@ -413,7 +416,7 @@ describe("上限（暫定値）", () => {
   });
 
   it("イベント上限：ちょうど100件なら event_limit は記録しない", async () => {
-    const res = await POST(webhookRequest(webhookBody(Array.from({ length: 100 }, () => stickerEvent()))));
+    const res = await POST(webhookRequest(webhookBody(Array.from({ length: 100 }, () => unsupportedMessageEvent()))));
     expect(res.status).toBe(200);
     expect(logsOf("event.skipped").filter((l) => l.reason === "event_limit")).toHaveLength(0);
   });
@@ -537,12 +540,29 @@ describe("E-2: メッセージ以外・テキスト以外のイベント（返�
     // fetch は既定のモック（呼ばれたら失敗）のまま
   });
 
-  it("画像・動画・音声・ファイル・位置情報 → not_text、返信しない", async () => {
+  it("画像・動画・音声・ファイル・位置情報 → 定型案内を 1 回ずつ返信（FAQ の判定・対応待ちの記録はしない）", async () => {
+    db.approvals = await approveAll();
+    const fetchMock = mockReplyFetch();
     const types = ["image", "video", "audio", "file", "location"];
-    const events = types.map((type, i) => customEvent({ type: "message", message: { id: `10010${i}`, type } }));
+    const events = types.map((type, i) => customEvent({ type: "message", timestamp: Date.now(), message: { id: `10010${i}`, type } }));
     const res = await POST(webhookRequest(webhookBody(events)));
     expect(res.status).toBe(200);
-    expect(logsOf("event.skipped").map((l) => [l.reason, l.messageType])).toEqual(types.map((t) => ["not_text", t]));
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(sentBodies(fetchMock).map((b) => b.messages[0].text)).toEqual(types.map(() => NON_TEXT_TEXT));
+    expect(new Set(sentBodies(fetchMock).map((b) => b.replyToken)).size).toBe(5);
+    expect(logsOf("event.skipped")).toHaveLength(0);
+    expect(logsOf("reply.succeeded").map((l) => [l.messageType, l.decision])).toEqual(
+      expect.arrayContaining(types.map((t) => [t, "non_text"])),
+    );
+    expect(db.callsOf("bot_list_active_faqs")).toHaveLength(0);
+    expect(db.callsOf("claim_event")).toHaveLength(5); // 重複処理の防止（処理権）は通常どおり
+  });
+
+  it("未知のメッセージ種別 → not_text、返信しない", async () => {
+    const res = await POST(webhookRequest(webhookBody([unsupportedMessageEvent()])));
+    expect(res.status).toBe(200);
+    expect(logsOf("event.skipped")).toMatchObject([{ reason: "not_text", messageType: "other" }]);
+    expect(logsOf("reply.succeeded")).toHaveLength(0);
   });
 });
 
@@ -653,7 +673,7 @@ describe("M-1: 時間の記録（durationMs：処理開始からの累積／repl
   });
 
   it("返信しないイベントと完了ログには replyDurationMs を付けない", async () => {
-    await POST(webhookRequest(webhookBody([stickerEvent()])));
+    await POST(webhookRequest(webhookBody([unsupportedMessageEvent()])));
     expect(logsOf("event.skipped")[0]).not.toHaveProperty("replyDurationMs");
     expect(logsOf("webhook.completed")[0]).not.toHaveProperty("replyDurationMs");
     expect(logsOf("webhook.completed")[0]).toHaveProperty("durationMs");

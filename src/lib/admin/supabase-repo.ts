@@ -126,10 +126,10 @@ export function createSupabaseRepo(client: SupabaseClient): AdminRepo {
       const rows = (data ?? []) as BroadcastItem[];
       return rows.length === 1 ? { ok: true, data: rows[0] } : { ok: false, error: "not_found" };
     },
-    async createBroadcast(body, recipientCount, recipientsSha256) {
+    async createBroadcast(body, recipientCount, recipientsSha256, target = "test") {
       const { data, error } = await client.rpc("admin_broadcast_create", {
         p_body: body,
-        p_target: "test",
+        p_target: target,
         p_recipient_count: recipientCount,
         p_recipients_sha256: recipientsSha256,
       });

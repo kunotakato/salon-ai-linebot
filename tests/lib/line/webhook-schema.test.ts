@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { classifyEvent, parseWebhookBody } from "@/lib/line/webhook-schema";
-import { followEvent, stickerEvent, textEvent } from "../../helpers";
+import { followEvent, stickerEvent, textEvent, unsupportedMessageEvent } from "../../helpers";
 
 describe("parseWebhookBody", () => {
   it("events が配列なら受け入れる（空配列も可）", () => {
@@ -39,7 +39,8 @@ describe("classifyEvent", () => {
   it.each([
     ["standby", () => textEvent("ダミー本文-schema-2", { mode: "standby" }), "standby_mode"],
     ["mode なし", () => ({ ...textEvent("ダミー本文-schema-3"), mode: undefined }), "invalid_mode"],
-    ["スタンプ", () => stickerEvent(), "not_text"],
+    ["未知のメッセージ種別", () => unsupportedMessageEvent(), "not_text"],
+    ["replyToken なしのスタンプ", () => ({ ...stickerEvent(), replyToken: null }), "no_reply_token"],
     ["follow", () => followEvent(), "not_message"],
     ["group のテキスト", () => ({ ...textEvent("ダミー本文-schema-g"), source: { type: "group", groupId: "Cdummygroup" } }), "not_user_chat"],
     ["room のテキスト", () => ({ ...textEvent("ダミー本文-schema-r"), source: { type: "room", roomId: "Rdummyroom" } }), "not_user_chat"],
@@ -56,6 +57,12 @@ describe("classifyEvent", () => {
   ])("%s → 返信しない（%s）", (_label, make, reason) => {
     const result = classifyEvent(make());
     expect(result).toMatchObject({ kind: "skip", reason });
+  });
+
+  it.each(["sticker", "image", "video", "audio", "file", "location"])("%s → 定型案内の対象（nonText、本文は空）", (type) => {
+    const ev: Record<string, unknown> = { ...stickerEvent(), message: { id: "100004", type } };
+    const result = classifyEvent(ev);
+    expect(result).toMatchObject({ kind: "text", nonText: true, text: "", replyToken: ev.replyToken, meta: { messageType: type } });
   });
 
   it("source.type が user なら userId がなくても返信対象（返信は userId を使わない。現在の仕様）", () => {

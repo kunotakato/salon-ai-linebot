@@ -25,7 +25,7 @@ import type { CatalogFailReason, CatalogSource } from "@/lib/answer/catalog-load
 import type { FaqClassifier } from "@/lib/ai/faq-classifier";
 import { type DecisionKind, decideBeforeCatalog, decideWithCatalog } from "@/lib/answer/decide";
 import { type AiDeps, type AiResult, decideWithAi, hasNoMatch } from "@/lib/answer/decide-ai";
-import { STAFF_TEXT, UNAVAILABLE_TEXT } from "@/lib/answer/templates";
+import { NON_TEXT_TEXT, STAFF_TEXT, UNAVAILABLE_TEXT } from "@/lib/answer/templates";
 import { log } from "@/lib/logger";
 import { type HandoffDeps, recordHandoffAndNotify } from "@/lib/notify/handoff";
 import type { BadRequestKind, ReplyResult } from "@/lib/line/reply";
@@ -47,6 +47,8 @@ const EVENT_ID_PATTERN = /^[0-9A-Z]{26}$/;
 export type ReplyEventInput = {
   replyToken: string;
   text: string;
+  /** テキスト以外（スタンプ・画像など）：判定をせず定型案内を返す */
+  nonText?: boolean;
   meta: EventMeta;
   webhookEventId: unknown;
   timestamp: unknown;
@@ -97,7 +99,7 @@ export const AI_CALL_CAP_MS = 4000;
 
 /** 返信文の判定の結果（②-D3） */
 export type ReplyDecision = {
-  decision: DecisionKind | "unavailable";
+  decision: DecisionKind | "unavailable" | "non_text";
   text: string;
   unavailableCause?: CatalogFailReason | "decide_exception";
   /** AI 分類を試みた場合だけ（STEP3-③） */
@@ -432,7 +434,8 @@ async function replyAfterClaim(
         now: deps.monotonicNow,
       }
     : null;
-  const decided = await decideReply(input.text, deps.catalog, ai);
+  // テキスト以外は FAQ・AI の判定をせず、定型案内を返す（対応待ちには記録しない）
+  const decided: ReplyDecision = input.nonText ? { decision: "non_text", text: NON_TEXT_TEXT } : await decideReply(input.text, deps.catalog, ai);
   const decisionFields = {
     decision: decided.decision,
     unavailableCause: decided.unavailableCause,

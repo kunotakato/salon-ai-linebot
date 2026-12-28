@@ -29,12 +29,12 @@ export default async function EditFaq({ params, searchParams }: { params: Promis
       </Card>
       <Card><FaqForm key={faq.revision} action={saveFaqAction} faq={faq} /></Card>
       <Card>
-        <p className="mb-2 text-base">{faq.active ? "この FAQ を自動回答に使わないようにします（削除はしません）。" : "この FAQ は無効です。有効にすると、承認済みであれば自動回答に使います。"}</p>
+        <p className="mb-2 text-base">{faq.active ? "この FAQ を回答の対象から外します。データは消さないため、「有効にする」でいつでも元に戻せます（完全な削除の機能はありません）。" : "この FAQ は無効（回答の対象外）です。「有効にする」で元に戻せます。承認済みであれば、自動回答に使います。"}</p>
         <form action={setActiveAction}>
           <input type="hidden" name="kind" value="faq" />
           <input type="hidden" name="id" value={id} />
           <input type="hidden" name="active" value={faq.active ? "false" : "true"} />
-          <SubmitButton variant="secondary">{faq.active ? "無効にする" : "有効にする"}</SubmitButton>
+          <SubmitButton variant="secondary">{faq.active ? "無効化（回答対象から外す）" : "有効にする（元に戻す）"}</SubmitButton>
         </form>
       </Card>
     </>

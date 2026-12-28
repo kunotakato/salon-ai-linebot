@@ -104,6 +104,11 @@ export function textEvent(text: string, options: EventOptions = {}): Record<stri
   };
 }
 
+/** 返信の対象外のメッセージ（未知の種別。not_text として扱われる）。返信しないイベントの代表として使う */
+export function unsupportedMessageEvent(): Record<string, unknown> {
+  return { ...stickerEvent(), message: { id: "100003", type: "hologram" } };
+}
+
 export function stickerEvent(): Record<string, unknown> {
   const replyToken = markSensitive(`dummy-reply-token-${dummyEventId()}`);
   return {

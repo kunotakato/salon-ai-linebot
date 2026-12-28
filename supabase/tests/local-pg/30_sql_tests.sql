@@ -21,16 +21,16 @@ insert into want values
  ('claim_event','service_role'),('begin_reply','service_role'),('finish_reply','service_role'),('end_without_reply','service_role'),
  ('bot_list_active_faqs','service_role'),('bot_list_active_menus','service_role'),('bot_list_approvals','service_role'),
  ('record_handoff','service_role'),('notify_try_acquire','service_role'),('notify_finish','service_role');
--- STEP4：検証するマイグレーションの本数を、試験の実行側が明示する（PGOPTIONS='-c t.expect_migrations=4' または 5）。
--- 4：従来の期待と完全一致。5：従来の期待＋一斉配信の 6 関数（authenticated のみ）と完全一致。
+-- STEP4：検証するマイグレーションの本数を、試験の実行側が明示する（PGOPTIONS='-c t.expect_migrations=4'・5・6）。
+-- 4：従来の期待と完全一致。5・6：従来の期待＋一斉配信の 6 関数（authenticated のみ）と完全一致（6 は live の追加。関数の数・権限は 5 と同じ）。
 -- 指定なし・それ以外の値、5 を指定して配信の表がない（適用漏れ）、4 を指定して表がある場合は不合格
-select t.ok('1 expect_migrations specified', current_setting('t.expect_migrations', true) in ('4', '5'), coalesce(current_setting('t.expect_migrations', true), '<unset>'));
-select t.eq('1 broadcasts table matches expect_migrations', (to_regclass('private.broadcasts') is not null)::text, (current_setting('t.expect_migrations', true) = '5')::text);
+select t.ok('1 expect_migrations specified', current_setting('t.expect_migrations', true) in ('4', '5', '6'), coalesce(current_setting('t.expect_migrations', true), '<unset>'));
+select t.eq('1 broadcasts table matches expect_migrations', (to_regclass('private.broadcasts') is not null)::text, (current_setting('t.expect_migrations', true) in ('5', '6'))::text);
 insert into want
   select fn, 'authenticated'
   from unnest(array['admin_broadcast_create','admin_broadcast_begin','admin_broadcast_finish','admin_broadcast_resolve',
                     'admin_list_broadcasts','admin_get_broadcast']) fn
-  where current_setting('t.expect_migrations', true) = '5';
+  where current_setting('t.expect_migrations', true) in ('5', '6');
 create temp table got as
   select p.proname::text fn, r role from pg_proc p join pg_namespace n on n.oid = p.pronamespace, unnest(array['anon','authenticated','service_role']) r
   where n.nspname in ('public','private') and has_function_privilege(r, p.oid, 'execute');

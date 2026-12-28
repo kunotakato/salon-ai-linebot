@@ -134,6 +134,7 @@ export async function POST(request: Request): Promise<Response> {
         replyTargets.push({
           replyToken: classified.replyToken,
           text: classified.text,
+          ...(classified.nonText ? { nonText: true } : {}),
           meta: { ...classified.meta, requestId },
           webhookEventId: classified.webhookEventId,
           timestamp: classified.timestamp,

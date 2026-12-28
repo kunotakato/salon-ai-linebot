@@ -59,7 +59,8 @@ export type BroadcastStatus = "draft" | "sending" | "sent" | "failed" | "unknown
 export type BroadcastItem = {
   id: number;
   body: string;
-  target: "test";
+  /** test：試験の宛先。live：友だち全員（recipient_count は通数の見込み（参考値）） */
+  target: "test" | "live";
   recipient_count: number;
   /** 宛先の組の指紋（SHA-256、16 進数 64 文字）。宛先の ID そのものは保存しない */
   recipients_sha256: string;
@@ -102,7 +103,7 @@ export interface AdminRepo {
   listNotifications(): Promise<RepoResult<NotificationItem[]>>;
   listBroadcasts(): Promise<RepoResult<BroadcastItem[]>>;
   getBroadcast(id: number): Promise<RepoResult<BroadcastItem>>;
-  createBroadcast(body: string, recipientCount: number, recipientsSha256: string): Promise<RepoResult<{ id: number }>>;
+  createBroadcast(body: string, recipientCount: number, recipientsSha256: string, target?: "test" | "live"): Promise<RepoResult<{ id: number }>>;
   /** 人数・指紋が下書きと違えば mismatch。quota：送る直前に確かめた上限と使用数（上限なしは null） */
   beginBroadcast(id: number, recipientCount: number, recipientsSha256: string, quota: { limit: number | null; used: number }): Promise<RepoResult<BroadcastBegin>>;
   /** sending のときだけ記録する。記録できなかった（すでに記録済みなど）は data: false */

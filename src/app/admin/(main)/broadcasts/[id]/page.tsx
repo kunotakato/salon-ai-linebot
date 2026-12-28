@@ -1,5 +1,8 @@
 import { notFound, unstable_rethrow } from "next/navigation";
-import { BROADCAST_OFF_LABELS, BROADCAST_STUCK_MS, CONFIRM_WORD, broadcastNoticeKey, broadcastResolvable, broadcastSetup, recipientsFingerprint } from "@/lib/admin/broadcast";
+import {
+  BROADCAST_OFF_LABELS, BROADCAST_STUCK_MS, CONFIRM_WORD, CONFIRM_WORD_LIVE, LIVE_AUDIENCE_SHA256,
+  broadcastNoticeKey, broadcastResolvable, broadcastSetup, effectiveLimit, liveRequiredCount, recipientsFingerprint,
+} from "@/lib/admin/broadcast";
 import { BROADCAST_STATUS_LABELS } from "@/lib/admin/load";
 import { requireAdmin } from "@/lib/admin/session";
 import { positiveInt } from "@/lib/admin/validate";
@@ -41,11 +44,19 @@ export default async function BroadcastDetail({ params, searchParams }: { params
   const b = item.data;
   const setup = broadcastSetup(mode);
   const draft = b.status === "draft";
-  // 下書きのときだけ、宛先の一致と今月の残りの通数を確かめる（送信のときにも、もう一度確かめる）
-  const sameRecipients = setup.recipients !== null && setup.recipients.length === b.recipient_count && recipientsFingerprint(setup.recipients) === b.recipients_sha256;
-  const quota = draft && setup.line && sameRecipients ? await setup.line.getQuota() : null;
-  const remaining = quota?.ok ? (quota.limit === null ? null : quota.limit - quota.used) : undefined;
-  const quotaOk = quota?.ok === true && (remaining === null || (remaining !== undefined && remaining >= b.recipient_count));
+  // 下書きのときだけ、送り先の一致と今月の残りの通数を確かめる（送信のときにも、もう一度確かめる）
+  const live = b.target === "live";
+  const sameRecipients = live
+    ? setup.audience?.target === "live" && b.recipients_sha256 === LIVE_AUDIENCE_SHA256
+    : setup.audience?.target === "test" && b.target === "test" && setup.audience.recipients.length === b.recipient_count && recipientsFingerprint(setup.audience.recipients) === b.recipients_sha256;
+  const quotaLine = setup.line ?? setup.liveLine;
+  const quota = draft && quotaLine && sameRecipients ? await quotaLine.getQuota() : null;
+  // 全員への配信：使う通数は、友だち追加の累計＋余裕の見込み（参考値）。確かめられなければ送信できない
+  const followers = draft && live && setup.liveLine && sameRecipients ? await setup.liveLine.getFollowers() : null;
+  const needed = live ? (followers?.ok ? liveRequiredCount(followers.followers) : null) : b.recipient_count;
+  const limit = quota?.ok ? effectiveLimit(quota.limit, setup.cap) : null;
+  const remaining = quota?.ok ? (limit === null ? null : limit - quota.used) : undefined;
+  const quotaOk = quota?.ok === true && needed !== null && (live ? remaining !== null && remaining !== undefined && remaining >= needed : remaining === null || (remaining !== undefined && remaining >= needed));
   const resolvable = broadcastResolvable(b);
   // URL の知らせを DB の状態と照らし合わせる（成功の知らせは、状態と合うときだけ。src/lib/admin/broadcast.ts）
   const msg = broadcastNoticeKey(sp.msg, b);
@@ -61,7 +72,7 @@ export default async function BroadcastDetail({ params, searchParams }: { params
         </div>
         <h2 className="mb-1 text-base font-bold">届く文（このとおりに送られます）</h2>
         <div className="rounded-2xl bg-lime-100 p-3 text-base whitespace-pre-wrap text-gray-900">{b.body}</div>
-        <p className="mt-2 text-sm text-gray-600">作成：{formatJst(b.created_at)}・宛先 {b.recipient_count} 人（試験の宛先だけ）</p>
+        <p className="mt-2 text-sm text-gray-600">作成：{formatJst(b.created_at)}・{live ? `友だち全員（作成時の通数の見込み ${b.recipient_count} 通）` : `宛先 ${b.recipient_count} 人（試験の宛先だけ）`}</p>
         {b.sending_at && <p className="text-sm text-gray-600">送信の開始：{formatJst(b.sending_at)}</p>}
         {b.finished_at && <p className="text-sm text-gray-600">結果の記録：{formatJst(b.finished_at)}</p>}
         {b.quota_limit !== null && b.quota_used !== null && <p className="text-sm text-gray-600">送信の前の通数：{b.quota_used} / {b.quota_limit} 通</p>}
@@ -70,21 +81,28 @@ export default async function BroadcastDetail({ params, searchParams }: { params
       {draft && (
         <Card>
           <h2 className="mb-2 text-base font-bold">送信の前の確認</h2>
-          {!setup.recipients ? (
+          {setup.audience === null ? (
             <ErrorBox>{BROADCAST_OFF_LABELS[setup.reason]}送信できません。</ErrorBox>
           ) : !sameRecipients ? (
-            <ErrorBox>下書きを作った後に宛先の設定が変わったため、送信できません。新しく作り直してください。</ErrorBox>
+            <ErrorBox>下書きを作った後に送り先の設定が変わったため、送信できません。新しく作り直してください。</ErrorBox>
           ) : !quota?.ok ? (
             <ErrorBox>今月の残りの通数を確かめられないため、送信できません。時間をおいて開き直してください。</ErrorBox>
+          ) : needed === null ? (
+            <ErrorBox>友だちの数（使う通数の見込み）を確かめられないため、送信できません。LINE の集計が準備できてから開き直してください。</ErrorBox>
           ) : (
             <>
               <ul className="mb-3 space-y-1 text-base">
-                <li>宛先：試験の宛先 {b.recipient_count} 人{setup.preview && "（プレビュー：架空。実際には送信しません）"}</li>
-                <li>使う通数：{b.recipient_count} 通</li>
-                <li>今月の残り：{remaining === null ? "上限なし" : `${remaining} 通（上限 ${quota.limit} 通・使用 ${quota.used} 通。概算）`}</li>
+                {live ? (
+                  <li className="font-bold">宛先：友だち全員（ブロックしている人には届きません）</li>
+                ) : (
+                  <li>宛先：試験の宛先 {b.recipient_count} 人{setup.preview && "（プレビュー：架空。実際には送信しません）"}</li>
+                )}
+                <li>使う通数：{live ? `最大 約 ${needed} 通（前日までの友だち追加の累計＋余裕。参考値）` : `${needed} 通`}</li>
+                <li>今月の残り：{remaining === null || remaining === undefined ? "上限なし" : `${remaining} 通（上限 ${limit} 通・使用 ${quota.used} 通。概算）`}</li>
+                {setup.cap !== null && <li className="text-sm text-gray-700">上限には、LINE のプランの上限と、月の送信数の上限（予算 {setup.cap} 通）の小さい方を使います。</li>}
               </ul>
               {quotaOk ? (
-                <ConfirmSendForm action={sendBroadcastAction} checkStatus={checkBroadcastStatusAction} id={b.id} word={CONFIRM_WORD} />
+                <ConfirmSendForm action={sendBroadcastAction} checkStatus={checkBroadcastStatusAction} id={b.id} word={live ? CONFIRM_WORD_LIVE : CONFIRM_WORD} />
               ) : (
                 <ErrorBox>今月の残りの通数が足りないため、送信できません。</ErrorBox>
               )}

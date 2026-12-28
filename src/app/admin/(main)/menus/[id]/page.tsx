@@ -29,11 +29,12 @@ export default async function EditMenu({ params, searchParams }: { params: Promi
       </Card>
       <Card><MenuForm key={menu.revision} action={saveMenuAction} menu={menu} /></Card>
       <Card>
+        <p className="mb-2 text-base">{menu.active ? "このメニューを回答の対象から外します。データは消さないため、「有効にする」でいつでも元に戻せます（完全な削除の機能はありません）。" : "このメニューは無効（回答の対象外）です。「有効にする」で元に戻せます。"}</p>
         <form action={setActiveAction}>
           <input type="hidden" name="kind" value="menu" />
           <input type="hidden" name="id" value={id} />
           <input type="hidden" name="active" value={menu.active ? "false" : "true"} />
-          <SubmitButton variant="secondary">{menu.active ? "無効にする（自動回答に使わない）" : "有効にする"}</SubmitButton>
+          <SubmitButton variant="secondary">{menu.active ? "無効化（回答対象から外す）" : "有効にする（元に戻す）"}</SubmitButton>
         </form>
       </Card>
     </>

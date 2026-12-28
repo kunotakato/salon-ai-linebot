@@ -14,17 +14,19 @@ export default async function Broadcasts({ searchParams }: { searchParams: Promi
     <>
       <PageTitle>お知らせの配信</PageTitle>
       <Notice msg={sp.msg} />
-      <Card className={setup.recipients ? "bg-sky-50" : "border-red-300 bg-red-50"}>
-        {setup.recipients ? (
+      <Card className={setup.audience ? "bg-sky-50" : "border-red-300 bg-red-50"}>
+        {setup.audience === null ? (
+          <p className="text-base font-bold text-red-900">{BROADCAST_OFF_LABELS[setup.reason]}</p>
+        ) : setup.audience.target === "live" ? (
+          <p className="text-base">送り先：友だち全員（月の送信数の上限 {setup.cap} 通の範囲で送ります）</p>
+        ) : (
           <p className="text-base">
-            送り先：試験の宛先 {setup.recipients.length} 人だけ（友だち全員には送りません）
+            送り先：試験の宛先 {setup.audience.recipients.length} 人だけ（友だち全員には送りません）
             {setup.preview && "（プレビュー：架空の宛先。実際には送信しません）"}
           </p>
-        ) : (
-          <p className="text-base font-bold text-red-900">{BROADCAST_OFF_LABELS[setup.reason]}</p>
         )}
       </Card>
-      {setup.recipients && <Link href="/admin/broadcasts/new" className={`${btn.primary} mb-4`}>＋ お知らせを作る</Link>}
+      {setup.audience && <Link href="/admin/broadcasts/new" className={`${btn.primary} mb-4`}>＋ お知らせを作る</Link>}
       {!list.ok && <ErrorBox>読み込めませんでした。</ErrorBox>}
       {list.ok && list.data.length === 0 && <p className="text-base">まだお知らせはありません。</p>}
       {list.ok && list.data.map((b) => (
@@ -35,7 +37,7 @@ export default async function Broadcasts({ searchParams }: { searchParams: Promi
               {b.resolved_manually && <Tag>手動で記録</Tag>}
             </div>
             <p className="line-clamp-2 whitespace-pre-wrap text-base">{b.body}</p>
-            <p className="mt-1 text-sm text-gray-600">作成：{formatJst(b.created_at)}・宛先 {b.recipient_count} 人{b.finished_at ? `・結果：${formatJst(b.finished_at)}` : ""}</p>
+            <p className="mt-1 text-sm text-gray-600">作成：{formatJst(b.created_at)}・{b.target === "live" ? `友だち全員（見込み ${b.recipient_count} 通）` : `宛先 ${b.recipient_count} 人`}{b.finished_at ? `・結果：${formatJst(b.finished_at)}` : ""}</p>
           </Card>
         </Link>
       ))}

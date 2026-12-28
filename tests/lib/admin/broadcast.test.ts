@@ -48,6 +48,12 @@ import * as actions from "@/app/admin/actions";
 import {
   type BroadcastLine,
   CONFIRM_WORD,
+  CONFIRM_WORD_LIVE,
+  LIVE_AUDIENCE_SHA256,
+  type LiveLine,
+  effectiveLimit,
+  liveRequiredCount,
+  usageSummary,
   PREVIEW_RECIPIENTS,
   broadcastNoticeKey,
   broadcastSetup,
@@ -60,7 +66,7 @@ import { PREVIEW_ACCOUNTS } from "@/lib/admin/config";
 import type { BroadcastItem } from "@/lib/admin/types";
 import { type FakeStore, createFakeRepo, createFakeStore } from "@/lib/admin/fake-repo";
 import { previewStore } from "@/lib/admin/session";
-import { getMessageQuota, multicastText } from "@/lib/line/broadcast";
+import { broadcastAllText, getFollowerCount, getMessageQuota, jstDate, multicastText } from "@/lib/line/broadcast";
 import { log } from "@/lib/logger";
 import { capturedLogs, markSensitive } from "../../helpers";
 
@@ -117,14 +123,14 @@ beforeEach(() => {
   sb.isAdmin = true;
   (globalThis as { __salonAdminPreview?: unknown }).__salonAdminPreview = undefined;
   vi.stubEnv("ADMIN_PREVIEW", "1");
-  for (const k of ["VERCEL_ENV", "VERCEL", "VERCEL_REGION", "BROADCAST_MODE", "BROADCAST_TEST_USER_IDS", "LINE_CHANNEL_ACCESS_TOKEN"]) vi.stubEnv(k, undefined as unknown as string);
+  for (const k of ["VERCEL_ENV", "VERCEL", "VERCEL_REGION", "BROADCAST_MODE", "BROADCAST_TEST_USER_IDS", "LINE_CHANNEL_ACCESS_TOKEN", "LINE_MONTHLY_MESSAGE_CAP"]) vi.stubEnv(k, undefined as unknown as string);
 });
 
 // ===========================================================================
 describe("実送信の条件（loadBroadcastConfig・broadcastSetup）", () => {
   it("すべての条件を満たすときだけ test（宛先と通信を返す）", () => {
     const c = loadBroadcastConfig(PROD);
-    expect(c).toEqual({ mode: "test", recipients: [A, B], accessToken: TOKEN });
+    expect(c).toEqual({ mode: "test", recipients: [A, B], accessToken: TOKEN, cap: null });
   });
 
   it("VERCEL_ENV が production 以外（未設定・空欄・preview・development・空白付き・大文字）はすべて停止", () => {
@@ -146,8 +152,8 @@ describe("実送信の条件（loadBroadcastConfig・broadcastSetup）", () => {
     expect(loadBroadcastConfig({ ...PROD, VERCEL: undefined, VERCEL_REGION: undefined, NODE_ENV: "development" })).toEqual({ mode: "off", reason: "non_production" });
   });
 
-  it("BROADCAST_MODE が test 以外（未設定・空欄・off・live・空白付き・大文字）はすべて停止", () => {
-    const want: Record<string, string> = { "": "off", off: "off", live: "invalid_mode", " test": "invalid_mode", "test ": "invalid_mode", TEST: "invalid_mode", broadcast: "invalid_mode" };
+  it("BROADCAST_MODE が test 以外（未設定・空欄・off・空白付き・大文字）はすべて停止。live は予算の上限の設定がなければ停止", () => {
+    const want: Record<string, string> = { "": "off", off: "off", live: "missing_cap", " live": "invalid_mode", LIVE: "invalid_mode", " test": "invalid_mode", "test ": "invalid_mode", TEST: "invalid_mode", broadcast: "invalid_mode" };
     expect(loadBroadcastConfig({ ...PROD, BROADCAST_MODE: undefined })).toEqual({ mode: "off", reason: "off" });
     for (const [v, reason] of Object.entries(want)) expect(loadBroadcastConfig({ ...PROD, BROADCAST_MODE: v }), v).toEqual({ mode: "off", reason });
   });
@@ -162,13 +168,13 @@ describe("実送信の条件（loadBroadcastConfig・broadcastSetup）", () => {
     expect(loadBroadcastConfig({ ...PROD, BROADCAST_TEST_USER_IDS: A.toUpperCase() })).toEqual({ mode: "off", reason: "invalid_recipients" });
     expect(loadBroadcastConfig({ ...PROD, LINE_CHANNEL_ACCESS_TOKEN: "" })).toEqual({ mode: "off", reason: "missing_token" });
     // 1 件（単独の動作確認）〜5 件は受け付ける。空白は取り除く
-    expect(loadBroadcastConfig({ ...PROD, BROADCAST_TEST_USER_IDS: ` ${A} ` })).toEqual({ mode: "test", recipients: [A], accessToken: TOKEN });
+    expect(loadBroadcastConfig({ ...PROD, BROADCAST_TEST_USER_IDS: ` ${A} ` })).toEqual({ mode: "test", recipients: [A], accessToken: TOKEN, cap: null });
     expect(loadBroadcastConfig({ ...PROD, BROADCAST_TEST_USER_IDS: [1, 2, 3, 4, 5].map(ID).join(",") }).mode).toBe("test");
   });
 
   it("既定（何も設定しない）は停止", () => {
     expect(loadBroadcastConfig({})).toEqual({ mode: "off", reason: "non_production" });
-    expect(broadcastSetup("supabase", {})).toEqual({ recipients: null, line: null, reason: "non_production" });
+    expect(broadcastSetup("supabase", {})).toEqual({ audience: null, recipients: null, line: null, liveLine: null, reason: "non_production", cap: null });
   });
 
   it("プレビューは架空の宛先と架空の通信（本番の設定があっても LINE には接続しない）", async () => {
@@ -636,5 +642,241 @@ describe("Server Action（管理者の確認・プレビュー・本番の方式
     store.broadcasts.find((b) => b.id === id)!.status = "unknown";
     expect(await redirectOf(actions.resolveBroadcastAction(form({ id: String(id), result: "failed" })))).toBe(`/admin/broadcasts/${id}?msg=broadcast_resolved`);
     expect(await redirectOf(actions.resolveBroadcastAction(form({ id: String(id), result: "sent" })))).toBe(`/admin/broadcasts/${id}?msg=broadcast_not_resolvable`);
+  });
+});
+
+// ===========================================================================
+// 友だち全員への配信（live）・月の送信数の上限（予算）・送信数の表示。LINE は模擬。実際の LINE には送らない
+// ===========================================================================
+const LIVE_ENV = { ...PROD, BROADCAST_MODE: "live", BROADCAST_TEST_USER_IDS: "", LINE_MONTHLY_MESSAGE_CAP: "300" };
+
+function fakeLiveLine(opts: { followers?: Awaited<ReturnType<LiveLine["getFollowers"]>>; quota?: Awaited<ReturnType<LiveLine["getQuota"]>>; result?: "sent" | "rejected" | "unknown" } = {}) {
+  const sends: { text: string; retryKey: string }[] = [];
+  const liveLine: LiveLine = {
+    getQuota: async () => opts.quota ?? { ok: true, limit: 5000, used: 100 },
+    getFollowers: async () => opts.followers ?? { ok: true, followers: 100, date: "20261227" },
+    broadcastAll: async (text, retryKey) => {
+      sends.push({ text, retryKey });
+      return { result: opts.result ?? "sent", status: opts.result === "unknown" ? undefined : opts.result === "rejected" ? 400 : 200 };
+    },
+  };
+  return { liveLine, sends };
+}
+async function liveDraft(store: FakeStore, count = 110) {
+  const r = await createFakeRepo(store, () => true).createBroadcast("【架空】臨時休業のお知らせです。", count, LIVE_AUDIENCE_SHA256, "live");
+  if (!r.ok) throw new Error("live draft");
+  return r.data.id;
+}
+
+describe("友だち全員への配信（live）の設定", () => {
+  it("全員への配信専用の識別値は、DB のマイグレーションの固定値と同じ", () => {
+    expect(LIVE_AUDIENCE_SHA256).toBe("37c8f8677898ebeda0f0955e2d8a8bf4cc09a5e2f40aba797b48b85d1a467f2b");
+  });
+
+  it("live は本番の条件＋予算の上限（LINE_MONTHLY_MESSAGE_CAP）が必須。上限の形式外・トークンなしは停止", () => {
+    expect(loadBroadcastConfig(LIVE_ENV)).toEqual({ mode: "live", accessToken: TOKEN, cap: 300 });
+    expect(loadBroadcastConfig({ ...LIVE_ENV, LINE_MONTHLY_MESSAGE_CAP: "" })).toEqual({ mode: "off", reason: "missing_cap" });
+    expect(loadBroadcastConfig({ ...LIVE_ENV, LINE_MONTHLY_MESSAGE_CAP: undefined })).toEqual({ mode: "off", reason: "missing_cap" });
+    for (const v of ["0", "-1", "1.5", "abc", "1e3", "01"]) expect(loadBroadcastConfig({ ...LIVE_ENV, LINE_MONTHLY_MESSAGE_CAP: v }), v).toEqual({ mode: "off", reason: "invalid_cap" });
+    expect(loadBroadcastConfig({ ...LIVE_ENV, LINE_CHANNEL_ACCESS_TOKEN: "" })).toEqual({ mode: "off", reason: "missing_token" });
+    expect(loadBroadcastConfig({ ...LIVE_ENV, VERCEL_ENV: "preview" })).toEqual({ mode: "off", reason: "non_production" });
+  });
+
+  it("既定（BROADCAST_MODE なし）は live にならない。test の設定では全員への配信の通信を作らない（型と値の両方で分離）", () => {
+    expect(broadcastSetup("supabase", { ...PROD, BROADCAST_MODE: undefined }).liveLine).toBeNull();
+    const t = broadcastSetup("supabase", PROD);
+    expect(t.audience).toEqual({ target: "test", recipients: [A, B] });
+    expect(t.liveLine).toBeNull();
+    expect(t.line && "broadcastAll" in t.line).toBe(false);
+    const p = broadcastSetup("preview", LIVE_ENV);
+    expect(p.liveLine).toBeNull(); // プレビューは live の設定があっても試験の宛先（架空）だけ
+    const l = broadcastSetup("supabase", LIVE_ENV);
+    expect([l.audience, l.line, l.recipients, l.cap]).toEqual([{ target: "live" }, null, null, 300]);
+    expect(l.liveLine).not.toBeNull();
+  });
+
+  it("通数の見込み（参考値）：友だち追加の累計＋余裕（10% と 10 通の大きい方）。0 人・形式外・上限超えは判断できない（null）", () => {
+    expect(liveRequiredCount(1)).toBe(11);
+    expect(liveRequiredCount(100)).toBe(110);
+    expect(liveRequiredCount(300)).toBe(330);
+    expect(liveRequiredCount(1001)).toBe(1001 + 101);
+    for (const v of [0, -1, 1.5, Number.NaN, 2_000_000]) expect(liveRequiredCount(v), String(v)).toBeNull();
+  });
+
+  it("月の上限：LINE の上限と予算の小さい方。送信数の表示は残り 20% 以下で warn、0 以下で over、取得できなければ unknown", () => {
+    expect([effectiveLimit(5000, 300), effectiveLimit(200, 300), effectiveLimit(null, 300), effectiveLimit(200, null), effectiveLimit(null, null)]).toEqual([300, 200, 300, 200, null]);
+    expect(usageSummary({ ok: true, limit: 200, used: 100 }, null)).toMatchObject({ state: "ok", remaining: 100, limit: 200 });
+    expect(usageSummary({ ok: true, limit: 200, used: 160 }, null)).toMatchObject({ state: "warn", remaining: 40 });
+    expect(usageSummary({ ok: true, limit: 5000, used: 250 }, 300)).toMatchObject({ state: "warn", remaining: 50, limit: 300, lineLimit: 5000, cap: 300 });
+    expect(usageSummary({ ok: true, limit: 200, used: 200 }, null)).toMatchObject({ state: "over", remaining: 0 });
+    expect(usageSummary({ ok: true, limit: null, used: 5 }, null)).toMatchObject({ state: "ok", remaining: null, limit: null });
+    expect(usageSummary({ ok: false }, 300)).toEqual({ state: "unknown" });
+    expect(usageSummary(null, 300)).toEqual({ state: "unknown" });
+  });
+});
+
+describe("友だち全員への配信（live）の送信の手順（模擬の LINE・架空のデータ）", () => {
+  it("正常：全員用の確認の言葉・友だちの数・残りの通数を確かめ、broadcast を 1 回だけ送る", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const { liveLine, sends } = fakeLiveLine();
+    const repo = createFakeRepo(store, () => true);
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })).toBe("sent");
+    const row = store.broadcasts.find((b) => b.id === id)!;
+    expect(sends).toEqual([{ text: row.body, retryKey: row.retryKey }]);
+    expect([row.status, row.recipient_count, row.quota_limit, row.quota_used]).toEqual(["sent", 110, 300, 100]);
+  });
+
+  it("test モードから全員に配信できない：試験の通信には全員への配信がなく、live の下書きは test の手順では送らない", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const { line, sends } = fakeLine();
+    const repo = createFakeRepo(store, () => true);
+    // live の下書きを test の手順（宛先と multicast）で送ろうとしても止まる
+    expect(await sendBroadcast({ repo, recipients: [A, B], line, id, confirm: CONFIRM_WORD })).toBe("mismatch");
+    expect(sends).toHaveLength(0);
+    // test の下書きを live の手順で送ろうとしても止まる
+    const tid = await draft(store, [A, B]);
+    const live = fakeLiveLine();
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine: live.liveLine, cap: 300, id: tid, confirm: CONFIRM_WORD_LIVE })).toBe("mismatch");
+    expect(live.sends).toHaveLength(0);
+    // DB の層でも、指紋が違えば始めない（test の下書きに全員の目印を渡す）
+    expect(await repo.beginBroadcast(tid, 2, LIVE_AUDIENCE_SHA256, { limit: 300, used: 0 })).toEqual({ ok: true, data: { result: "mismatch" } });
+    expect([statusOf(store, id), statusOf(store, tid)]).toEqual(["draft", "draft"]);
+  });
+
+  it("予算の上限が未設定なら live で送らない（DB・LINE に触れない）", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const repo = createFakeRepo(store, () => true);
+    const spy = vi.spyOn(repo, "getBroadcast");
+    const { liveLine, sends } = fakeLiveLine();
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, id, confirm: CONFIRM_WORD_LIVE })).toBe("off");
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: null, id, confirm: CONFIRM_WORD_LIVE })).toBe("off");
+    expect(spy).not.toHaveBeenCalled();
+    expect([sends.length, statusOf(store, id)]).toEqual([0, "draft"]);
+  });
+
+  it("確認の言葉：試験用の言葉や違う言葉では送らない", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const { liveLine, sends } = fakeLiveLine();
+    for (const c of [null, "", CONFIRM_WORD, "全員", "全員に配信"]) {
+      expect(await sendBroadcast({ repo: createFakeRepo(store, () => true), recipients: null, line: null, liveLine, cap: 300, id, confirm: c })).toBe("confirm");
+    }
+    expect(sends).toHaveLength(0);
+  });
+
+  it("残りの通数が不足：送らない（予算の上限・LINE の上限のどちらでも）。ちょうど足りれば送る", async () => {
+    const cases: [Awaited<ReturnType<LiveLine["getQuota"]>>, number, string][] = [
+      [{ ok: true, limit: 5000, used: 200 }, 300, "quota"], // 予算 300 − 200 = 100 < 110
+      [{ ok: true, limit: 200, used: 100 }, 5000, "quota"], // LINE 200 − 100 = 100 < 110
+      [{ ok: true, limit: 5000, used: 190 }, 300, "sent"], // 300 − 190 = 110（ちょうど）
+    ];
+    for (const [quota, cap, want] of cases) {
+      const store = createFakeStore();
+      const id = await liveDraft(store);
+      const { liveLine, sends } = fakeLiveLine({ quota });
+      expect(await sendBroadcast({ repo: createFakeRepo(store, () => true), recipients: null, line: null, liveLine, cap, id, confirm: CONFIRM_WORD_LIVE }), want).toBe(want);
+      expect(sends.length).toBe(want === "sent" ? 1 : 0);
+    }
+  });
+
+  it("残りの通数を確かめられない：送らない", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const { liveLine, sends } = fakeLiveLine({ quota: { ok: false } });
+    expect(await sendBroadcast({ repo: createFakeRepo(store, () => true), recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })).toBe("quota_unknown");
+    expect([sends.length, statusOf(store, id)]).toEqual([0, "draft"]);
+  });
+
+  it("人数（友だちの数）の取得に失敗・0 人：送らない（下書きのまま）", async () => {
+    for (const followers of [{ ok: false } as const, { ok: true, followers: 0, date: "20261227" } as const]) {
+      const store = createFakeStore();
+      const id = await liveDraft(store);
+      const { liveLine, sends } = fakeLiveLine({ followers });
+      expect(await sendBroadcast({ repo: createFakeRepo(store, () => true), recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })).toBe("audience_unknown");
+      expect([sends.length, statusOf(store, id)]).toEqual([0, "draft"]);
+    }
+  });
+
+  it("二重送信を防止：2 回目は not_draft、同時の連打でも broadcast は 1 回だけ", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const { liveLine, sends } = fakeLiveLine();
+    const repo = createFakeRepo(store, () => true);
+    const r = await Promise.all([1, 2, 3].map(() => sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })));
+    expect(r.filter((x) => x === "sent")).toHaveLength(1);
+    expect(r.filter((x) => x === "not_draft")).toHaveLength(2);
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })).toBe("not_draft");
+    expect(sends).toHaveLength(1);
+  });
+
+  it("結果不明・通信障害：自動で再送しない。結果を記録するまで別の配信も送らない", async () => {
+    const store = createFakeStore();
+    const id = await liveDraft(store);
+    const id2 = await liveDraft(store);
+    const { liveLine, sends } = fakeLiveLine({ result: "unknown" });
+    const repo = createFakeRepo(store, () => true);
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: 300, id, confirm: CONFIRM_WORD_LIVE })).toBe("unknown");
+    expect(await sendBroadcast({ repo, recipients: null, line: null, liveLine, cap: 300, id: id2, confirm: CONFIRM_WORD_LIVE })).toBe("busy");
+    expect(sends).toHaveLength(1);
+    // 送信の途中の例外も結果不明として扱う（成功にしない）
+    const store2 = createFakeStore();
+    const id3 = await liveDraft(store2);
+    const throwing: LiveLine = { ...fakeLiveLine().liveLine, broadcastAll: async () => { throw new Error("network"); } };
+    expect(await sendBroadcast({ repo: createFakeRepo(store2, () => true), recipients: null, line: null, liveLine: throwing, cap: 300, id: id3, confirm: CONFIRM_WORD_LIVE })).toBe("unknown");
+  });
+
+  it("test の手順にも予算の上限を適用する（残りが宛先の数より少なければ送らない）", async () => {
+    const store = createFakeStore();
+    const id = await draft(store, [A, B]);
+    const { line, sends } = fakeLine({ quota: { ok: true, limit: 5000, used: 299 } });
+    expect(await sendBroadcast({ repo: createFakeRepo(store, () => true), recipients: [A, B], line, cap: 300, id, confirm: CONFIRM_WORD })).toBe("quota");
+    expect(sends).toHaveLength(0);
+  });
+});
+
+describe("LINE の通信（broadcastAllText・getFollowerCount。fetch は模擬）", () => {
+  const KEY = "00000000-0000-4000-8000-0000000000bb";
+
+  it("broadcast：宛先なしで文と retry key を送る。結果の分類は multicast と同じ。不正な文・キーは通信しない", async () => {
+    const f = vi.fn(async () => new Response("{}", { status: 200 }));
+    expect(await broadcastAllText({ text: "本文", accessToken: TOKEN, retryKey: KEY, timeoutMs: 1000, fetchImpl: f })).toEqual({ result: "sent", status: 200 });
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.line.me/v2/bot/message/broadcast");
+    expect((init.headers as Record<string, string>)["X-Line-Retry-Key"]).toBe(KEY);
+    expect(JSON.parse(init.body as string)).toEqual({ messages: [{ type: "text", text: "本文" }] });
+    for (const [status, want] of [[400, "rejected"], [409, "unknown"], [500, "unknown"]] as const) {
+      expect((await broadcastAllText({ text: "x", accessToken: TOKEN, retryKey: KEY, timeoutMs: 1000, fetchImpl: async () => new Response("", { status }) })).result).toBe(want);
+    }
+    const g = vi.fn(async () => new Response("{}", { status: 200 }));
+    expect((await broadcastAllText({ text: "x", accessToken: TOKEN, retryKey: "bad", timeoutMs: 1000, fetchImpl: g })).result).toBe("rejected");
+    expect((await broadcastAllText({ text: "あ".repeat(501), accessToken: TOKEN, retryKey: KEY, timeoutMs: 1000, fetchImpl: g })).result).toBe("rejected");
+    expect(g).not.toHaveBeenCalled();
+  });
+
+  it("友だちの数：前日（UTC+9）が ready なら followers を使う。前々日は前日が unready のときだけ取得する", async () => {
+    const now = Date.parse("2026-12-28T01:00:00Z"); // JST 12/28 10:00
+    expect([jstDate(now, 1), jstDate(now, 2)]).toEqual(["20261227", "20261226"]);
+    const ready = vi.fn(async () => new Response(JSON.stringify({ status: "ready", followers: 120, targetedReaches: 80, blocks: 5 }), { status: 200 }));
+    expect(await getFollowerCount({ accessToken: TOKEN, timeoutMs: 1000, nowMs: now, fetchImpl: ready })).toEqual({ ok: true, followers: 120, date: "20261227" });
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect((ready.mock.calls[0] as unknown as [string])[0]).toBe("https://api.line.me/v2/bot/insight/followers?date=20261227");
+    const seq = [{ status: "unready" }, { status: "ready", followers: 90 }];
+    const fallback = vi.fn(async () => new Response(JSON.stringify(seq.shift()), { status: 200 }));
+    expect(await getFollowerCount({ accessToken: TOKEN, timeoutMs: 1000, nowMs: now, fetchImpl: fallback })).toEqual({ ok: true, followers: 90, date: "20261226" });
+    expect(fallback).toHaveBeenCalledTimes(2);
+  });
+
+  it("友だちの数を確かめられない（unready が続く・out_of_service・形式外・HTTP エラー・通信の失敗）は ok: false。out_of_service では前々日を取得しない", async () => {
+    const one = (body: unknown, status = 200) => vi.fn(async () => new Response(JSON.stringify(body), { status }));
+    const oos = one({ status: "out_of_service" });
+    expect(await getFollowerCount({ accessToken: TOKEN, timeoutMs: 1000, fetchImpl: oos })).toEqual({ ok: false });
+    expect(oos).toHaveBeenCalledTimes(1);
+    for (const f of [one({ status: "unready" }), one({ status: "ready" }), one({ status: "ready", followers: -1 }), one({ status: "ready", followers: "10" }), one({ status: "ready", followers: 10 }, 500)]) {
+      expect(await getFollowerCount({ accessToken: TOKEN, timeoutMs: 1000, fetchImpl: f })).toEqual({ ok: false });
+    }
+    expect(await getFollowerCount({ accessToken: TOKEN, timeoutMs: 1000, fetchImpl: async () => { throw new Error("network"); } })).toEqual({ ok: false });
   });
 });

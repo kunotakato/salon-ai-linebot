@@ -133,7 +133,7 @@ const ADMIN_ACTIONS = [
 const ADMIN_RESULTS = ["ok", "denied", "invalid", "stale", "failed"] as const;
 /** STEP4：一斉配信の送信の結果（固定の値。文・宛先は出さない） */
 const BROADCAST_OUTCOMES = [
-  "sent", "failed", "unknown", "unrecorded_sent", "unrecorded_failed", "unrecorded_unknown", "off", "confirm", "not_draft", "busy", "mismatch", "quota", "quota_unknown",
+  "sent", "failed", "unknown", "unrecorded_sent", "unrecorded_failed", "unrecorded_unknown", "off", "confirm", "not_draft", "busy", "mismatch", "quota", "quota_unknown", "audience_unknown",
   "error_not_found", "error_stale", "error_invalid", "error_duplicate", "error_denied", "error_failed",
 ] as const;
 const RPC_KINDS = ["config", "invalid_input", "auth", "timeout", "network", "server", "unexpected_response", "not_allowed"] as const;
@@ -141,7 +141,7 @@ const RPC_COMMITS = ["not_applied", "unknown"] as const;
 const REPLY_STATUSES = ["succeeded", "failed", "unknown"] as const;
 const REPLY_OUTCOMES = ["sent", "rejected", "not_attempted", "unknown"] as const;
 /** ②-D3：判定の種類と、一覧の取得の結果（エラーの種類。顧客の内容ではない） */
-const DECISIONS = ["answer", "clarify", "staff", "greeting", "unavailable"] as const;
+const DECISIONS = ["answer", "clarify", "staff", "greeting", "unavailable", "non_text"] as const;
 const CATALOG_FAIL_REASONS = [
   "timeout", "network", "http", "unexpected_response", "rpc_error", "time_budget_exhausted", "index_error",
 ] as const;

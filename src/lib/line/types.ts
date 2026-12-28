@@ -16,6 +16,8 @@ export type ClassifiedEvent =
       kind: "text";
       replyToken: string;
       text: string;
+      /** テキスト以外（スタンプ・画像など）：本文は空で、定型案内を返す */
+      nonText?: true;
       meta: EventMeta;
       /** 重複判定に使う値（形式の検証は返信処理の側で行う。不正なら返信しない） */
       webhookEventId: unknown;

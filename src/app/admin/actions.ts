@@ -9,7 +9,7 @@ import { redirect } from "next/navigation";
 import { log } from "@/lib/logger";
 import { approveContent } from "@/lib/admin/approve";
 import { type AdminContext, requireAdmin, signIn, signOut } from "@/lib/admin/session";
-import { type BroadcastLine, broadcastSetup, parseBroadcastBody, recipientsFingerprint, sendBroadcast } from "@/lib/admin/broadcast";
+import { type BroadcastLine, broadcastSetup, parseBroadcastBody, recipientsFingerprint, sendBroadcast, type LiveLine, LIVE_AUDIENCE_SHA256, liveRequiredCount } from "@/lib/admin/broadcast";
 import type { ContentKind, HandoffStatus, RepoError } from "@/lib/admin/types";
 import { parseFaqForm, parseMenuForm, positiveInt } from "@/lib/admin/validate";
 
@@ -183,16 +183,16 @@ export async function setHandoffStatusAction(form: FormData): Promise<void> {
  * - それ以外：環境変数の設定。モードが test のときだけ、BROADCAST_TEST_USER_IDS の宛先と LINE を返す。
  *   off・設定の誤りでは、宛先も通信も null（送信の手順の最初で止まる）。
  */
-function broadcastDeps(ctx: AdminContext): { recipients: string[] | null; line: BroadcastLine | null } {
-  // 画面と同じ判定（src/lib/admin/broadcast.ts の broadcastSetup）を使う
+function broadcastDeps(ctx: AdminContext): { recipients: string[] | null; line: BroadcastLine | null; liveLine: LiveLine | null; cap: number | null } {
+  // 画面と同じ判定（src/lib/admin/broadcast.ts の broadcastSetup）を使う。test と live の通信は別々（test からは全員に送れない）
   const setup = broadcastSetup(ctx.mode);
-  return { recipients: setup.recipients, line: setup.line };
+  return { recipients: setup.recipients, line: setup.line, liveLine: setup.liveLine, cap: setup.cap };
 }
 
 export async function createBroadcastAction(_prev: FormState, form: FormData): Promise<FormState> {
   const ctx = await requireAdmin();
-  const { recipients } = broadcastDeps(ctx);
-  if (!recipients) {
+  const { recipients, liveLine } = broadcastDeps(ctx);
+  if (!recipients && !liveLine) {
     audit("broadcast_create", "invalid");
     return { errors: ["配信は停止中のため、お知らせを作れません（運用担当者にご連絡ください）。"] };
   }
@@ -201,7 +201,19 @@ export async function createBroadcastAction(_prev: FormState, form: FormData): P
     audit("broadcast_create", "invalid");
     return { errors: [parsed.error] };
   }
-  const r = await ctx.repo.createBroadcast(parsed.body, recipients.length, recipientsFingerprint(recipients));
+  let r: Awaited<ReturnType<typeof ctx.repo.createBroadcast>>;
+  if (liveLine) {
+    // 全員への配信：下書きの通数は作成時の見込み（参考値）。送信の直前に、もう一度見込みと残りの通数を確かめる
+    const followers = await liveLine.getFollowers();
+    const required = followers.ok ? liveRequiredCount(followers.followers) : null;
+    if (required === null) {
+      audit("broadcast_create", "invalid");
+      return { errors: ["友だちの数を確かめられないため、お知らせを作れません。時間をおいてもう一度お試しください。"] };
+    }
+    r = await ctx.repo.createBroadcast(parsed.body, required, LIVE_AUDIENCE_SHA256, "live");
+  } else {
+    r = await ctx.repo.createBroadcast(parsed.body, recipients!.length, recipientsFingerprint(recipients!));
+  }
   audit("broadcast_create", r.ok ? "ok" : resultOf(r.error));
   if (!r.ok) return { errors: [ERROR_TEXT[r.error]] };
   redirect(`/admin/broadcasts/${r.data.id}?msg=broadcast_draft`);
@@ -214,8 +226,8 @@ export async function sendBroadcastAction(form: FormData): Promise<void> {
     log("warn", { event: "admin.action", adminAction: "broadcast_send", adminResult: "invalid" });
     redirect("/admin/broadcasts?msg=error_invalid");
   }
-  const { recipients, line } = broadcastDeps(ctx);
-  const outcome = await sendBroadcast({ repo: ctx.repo, recipients, line, id, confirm: form.get("confirm") });
+  const { recipients, line, liveLine, cap } = broadcastDeps(ctx);
+  const outcome = await sendBroadcast({ repo: ctx.repo, recipients, line, liveLine, cap, id, confirm: form.get("confirm") });
   // 記録するのは操作の種類と結果（固定の値）だけ。文・宛先・retry key は出さない
   log(outcome === "sent" ? "info" : "warn", { event: "admin.action", adminAction: "broadcast_send", broadcastOutcome: outcome });
   redirect(`/admin/broadcasts/${id}?msg=broadcast_${outcome}`);

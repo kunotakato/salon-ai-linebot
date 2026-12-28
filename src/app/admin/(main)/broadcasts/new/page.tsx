@@ -12,12 +12,16 @@ export default async function NewBroadcast() {
   return (
     <>
       <PageTitle back={{ href: "/admin/broadcasts", label: "配信の一覧" }}>お知らせを作る</PageTitle>
-      {!setup.recipients ? (
+      {setup.audience === null ? (
         <ErrorBox>{BROADCAST_OFF_LABELS[setup.reason]}</ErrorBox>
       ) : (
         <>
           <Card className="bg-sky-50">
-            <p className="text-base">送り先：試験の宛先 {setup.recipients.length} 人だけ{setup.preview && "（プレビュー：架空の宛先）"}</p>
+            {setup.audience.target === "live" ? (
+              <p className="text-base font-bold">送り先：友だち全員（下書きの保存では送信しません。送信の前に、通数の見込みと残りを確認します）</p>
+            ) : (
+              <p className="text-base">送り先：試験の宛先 {setup.audience.recipients.length} 人だけ{setup.preview && "（プレビュー：架空の宛先）"}</p>
+            )}
           </Card>
           <Card><BroadcastForm action={createBroadcastAction} maxChars={MAX_BROADCAST_BODY_CHARS} /></Card>
         </>

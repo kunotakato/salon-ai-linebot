@@ -7,8 +7,14 @@
  *   かつ試験用の宛先が有効、かつ管理者として認証済み（Server Action の requireAdmin と DB の private.is_admin）のときだけ。
  *   それ以外はすべて停止（既定は停止）。next dev（NODE_ENV=development）・Mac のローカル・Vercel のプレビューでは送らない。
  *   限界：これらの値をすべて手で設定して next start で動かした場合は防げない（運用で、ローカルに本番の値を置かない）。
- * - BROADCAST_TEST_USER_IDS の宛先（同意済みの試験用アカウント、1〜5 件）だけに multicast で送る。
- *   "test" 以外のモード（"live" など）は送信しない（友だち全員への配信は実装していない）。
+ *   live（友だち全員）も同じ本番の条件に加え、LINE_MONTHLY_MESSAGE_CAP（月の送信数の上限。予算）の設定が必須。既定は無効。
+ * - test：BROADCAST_TEST_USER_IDS の宛先（同意済みの試験用アカウント、1〜5 件）だけに multicast で送る。
+ *   test の通信（BroadcastLine）には全員への配信の機能がない（型で分離。test から全員には送れない）。
+ * - live：友だち全員に broadcast で送る（LiveLine。live の設定のときだけ作る）。確認の言葉は「全員に配信する」。
+ *   使う通数の見込み＝友だち追加の累計（followers。参考の上限）＋余裕（10% と 10 通の大きい方。集計後の増加の分）。
+ *   この見込みは参考値で、予算の超過を完全に防ぐものではない（最後の防止は、LINE が月の上限を超える送信を拒否すること）。
+ *   友だちの数・残りの通数を確かめられない、または見込みが残りを超えるときは送らない。
+ * - 月の上限：LINE の上限と LINE_MONTHLY_MESSAGE_CAP の小さい方を使い、残りが必要数より少なければ送らない（test も同じ）。
  * - プレビュー（ADMIN_PREVIEW）と自動テストは、架空の通信（previewLine・テストの模擬）だけを使う。
  * - 確認の言葉（「配信する」）の入力がなければ送らない。
  * - 送る直前に LINE から上限と今月の使用数を取得し、取得できない・残りが宛先の数より少ないときは送らない（DB でも再確認）。
@@ -20,19 +26,43 @@
  */
 import { createHash } from "node:crypto";
 import { LINE_USER_ID_PATTERN } from "@/lib/line/push";
-import { MAX_BROADCAST_BODY_CHARS, MAX_BROADCAST_RECIPIENTS, type MulticastResult, type QuotaResult, getMessageQuota, multicastText } from "@/lib/line/broadcast";
+import {
+  type FollowerCount,
+  MAX_BROADCAST_BODY_CHARS,
+  MAX_BROADCAST_RECIPIENTS,
+  type MulticastResult,
+  type QuotaResult,
+  broadcastAllText,
+  getFollowerCount,
+  getMessageQuota,
+  multicastText,
+} from "@/lib/line/broadcast";
 import type { AdminRepo, BroadcastItem, RepoError } from "./types";
 
 type Env = Record<string, string | undefined>;
 
 export const CONFIRM_WORD = "配信する";
+/** 友だち全員への配信の確認の言葉（試験の配信と別にし、取り違えを防ぐ） */
+export const CONFIRM_WORD_LIVE = "全員に配信する";
 export const QUOTA_TIMEOUT_MS = 5_000;
 export const MULTICAST_TIMEOUT_MS = 10_000;
+/** 全員への配信の見込みの上限（DB の制約と同じ） */
+export const MAX_LIVE_COUNT = 1_000_000;
 
-export type BroadcastOffReason = "off" | "non_production" | "invalid_mode" | "missing_recipients" | "invalid_recipients" | "missing_token";
+export type BroadcastOffReason =
+  | "off" | "non_production" | "invalid_mode" | "missing_recipients" | "invalid_recipients" | "missing_token" | "missing_cap" | "invalid_cap";
 export type BroadcastConfig =
   | { mode: "off"; reason: BroadcastOffReason }
-  | { mode: "test"; recipients: string[]; accessToken: string };
+  | { mode: "test"; recipients: string[]; accessToken: string; cap: number | null }
+  | { mode: "live"; accessToken: string; cap: number };
+
+/** LINE_MONTHLY_MESSAGE_CAP：空欄なら null（アプリ側の上限なし）。正の整数以外は invalid */
+export function parseMonthlyCap(raw: string | undefined): { ok: true; cap: number | null } | { ok: false } {
+  const v = (raw ?? "").trim();
+  if (v === "") return { ok: true, cap: null };
+  if (!/^[1-9][0-9]{0,8}$/.test(v)) return { ok: false };
+  return { ok: true, cap: Number(v) };
+}
 
 export function loadBroadcastConfig(env: Env = process.env): BroadcastConfig {
   // 実送信は Vercel の本番だけ（どれか 1 つでも未設定・空欄・違う値なら停止）
@@ -40,7 +70,15 @@ export function loadBroadcastConfig(env: Env = process.env): BroadcastConfig {
     return { mode: "off", reason: "non_production" };
   }
   const mode = env.BROADCAST_MODE;
-  if (mode !== "test") return { mode: "off", reason: mode === undefined || mode === "" || mode === "off" ? "off" : "invalid_mode" };
+  if (mode !== "test" && mode !== "live") return { mode: "off", reason: mode === undefined || mode === "" || mode === "off" ? "off" : "invalid_mode" };
+  const cap = parseMonthlyCap(env.LINE_MONTHLY_MESSAGE_CAP);
+  if (!cap.ok) return { mode: "off", reason: "invalid_cap" };
+  if (mode === "live") {
+    if (cap.cap === null) return { mode: "off", reason: "missing_cap" };
+    const token = env.LINE_CHANNEL_ACCESS_TOKEN?.trim();
+    if (!token) return { mode: "off", reason: "missing_token" };
+    return { mode: "live", accessToken: token, cap: cap.cap };
+  }
   const ids = (env.BROADCAST_TEST_USER_IDS ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "");
   if (ids.length === 0) return { mode: "off", reason: "missing_recipients" };
   if (ids.length > MAX_BROADCAST_RECIPIENTS || new Set(ids).size !== ids.length || !ids.every((id) => LINE_USER_ID_PATTERN.test(id))) {
@@ -48,7 +86,7 @@ export function loadBroadcastConfig(env: Env = process.env): BroadcastConfig {
   }
   const accessToken = env.LINE_CHANNEL_ACCESS_TOKEN?.trim();
   if (!accessToken) return { mode: "off", reason: "missing_token" };
-  return { mode: "test", recipients: ids, accessToken };
+  return { mode: "test", recipients: ids, accessToken, cap: cap.cap };
 }
 
 /** 宛先の組の指紋（順番によらない）。ID の代わりに DB に記録し、下書きと送信時で宛先が同じかを確かめる */
@@ -56,11 +94,62 @@ export function recipientsFingerprint(recipients: readonly string[]): string {
   return createHash("sha256").update([...recipients].sort().join("\n"), "utf8").digest("hex");
 }
 
-/** LINE との通信（本番は LINE、プレビュー・テストは架空のもの） */
+/** 友だち全員への配信の目印の指紋（宛先の ID の代わり。試験の宛先の指紋とは別の値） */
+export const LIVE_AUDIENCE_SHA256 = createHash("sha256").update("salon-line-broadcast:all-friends", "utf8").digest("hex");
+
+/** 送り先：試験の宛先（ID の一覧）か、友だち全員 */
+export type Audience = { target: "test"; recipients: string[] } | { target: "live" };
+
+/**
+ * 全員への配信で使う通数の見込み（参考値）：友だち追加の累計＋余裕（10% と 10 通の大きい方）。
+ * 0 人・形式外・上限超えなら null（判断できないため送らない）。
+ */
+export function liveRequiredCount(followers: number): number | null {
+  if (!Number.isSafeInteger(followers) || followers < 1) return null;
+  const n = followers + Math.max(10, Math.ceil(followers * 0.1));
+  return n <= MAX_LIVE_COUNT ? n : null;
+}
+
+/** 月の上限：LINE の上限とアプリの上限（予算）の小さい方。どちらもなければ null（上限なし） */
+export function effectiveLimit(lineLimit: number | null, cap: number | null): number | null {
+  if (lineLimit === null) return cap;
+  if (cap === null) return lineLimit;
+  return Math.min(lineLimit, cap);
+}
+
+/** 今月の LINE の送信数の表示と警告（残りが上限の 20% 以下で warn、0 以下で over） */
+export const USAGE_WARN_RATIO = 0.2;
+export type UsageSummary =
+  | { state: "unknown" }
+  | { state: "ok" | "warn" | "over"; used: number; limit: number | null; remaining: number | null; lineLimit: number | null; cap: number | null };
+export function usageSummary(quota: QuotaResult | null, cap: number | null): UsageSummary {
+  if (!quota || !quota.ok) return { state: "unknown" };
+  const limit = effectiveLimit(quota.limit, cap);
+  const remaining = limit === null ? null : limit - quota.used;
+  const state = limit === null || remaining === null ? "ok" : remaining <= 0 ? "over" : remaining <= limit * USAGE_WARN_RATIO ? "warn" : "ok";
+  return { state, used: quota.used, limit, remaining, lineLimit: quota.limit, cap };
+}
+
+/** 試験の宛先への配信の通信（本番は LINE、プレビュー・テストは架空のもの）。全員への配信の機能は持たない */
 export type BroadcastLine = {
   getQuota(): Promise<QuotaResult>;
   multicast(to: readonly string[], text: string, retryKey: string): Promise<MulticastResult>;
 };
+
+/** 友だち全員への配信の通信（live の設定のときだけ作る）。試験の宛先への送信の機能は持たない */
+export type LiveLine = {
+  getQuota(): Promise<QuotaResult>;
+  getFollowers(): Promise<FollowerCount>;
+  broadcastAll(text: string, retryKey: string): Promise<MulticastResult>;
+};
+
+export function liveLineFor(accessToken: string): LiveLine {
+  return {
+    getQuota: () => getMessageQuota({ accessToken, timeoutMs: QUOTA_TIMEOUT_MS }),
+    getFollowers: () => getFollowerCount({ accessToken, timeoutMs: QUOTA_TIMEOUT_MS }),
+    broadcastAll: (text, retryKey) => broadcastAllText({ text, accessToken, retryKey, timeoutMs: MULTICAST_TIMEOUT_MS }),
+  };
+}
 
 export function lineFor(accessToken: string): BroadcastLine {
   return {
@@ -84,13 +173,29 @@ export function previewLine(): BroadcastLine {
  * - supabase：loadBroadcastConfig の条件をすべて満たすときだけ、宛先と LINE の通信。それ以外は宛先も通信も null。
  */
 export type BroadcastSetup =
-  | { recipients: string[]; line: BroadcastLine; preview: boolean }
-  | { recipients: null; line: null; reason: BroadcastOffReason };
+  | { audience: { target: "test"; recipients: string[] }; recipients: string[]; line: BroadcastLine; liveLine: null; preview: boolean; cap: number | null }
+  | { audience: { target: "live" }; recipients: null; line: null; liveLine: LiveLine; preview: false; cap: number }
+  | { audience: null; recipients: null; line: null; liveLine: null; reason: BroadcastOffReason; cap: null };
 export function broadcastSetup(adminMode: "preview" | "supabase", env: Env = process.env): BroadcastSetup {
-  if (adminMode === "preview") return { recipients: [...PREVIEW_RECIPIENTS], line: previewLine(), preview: true };
+  if (adminMode === "preview") {
+    const recipients = [...PREVIEW_RECIPIENTS];
+    return { audience: { target: "test", recipients }, recipients, line: previewLine(), liveLine: null, preview: true, cap: null };
+  }
   const config = loadBroadcastConfig(env);
-  if (config.mode !== "test") return { recipients: null, line: null, reason: config.reason };
-  return { recipients: config.recipients, line: lineFor(config.accessToken), preview: false };
+  if (config.mode === "off") return { audience: null, recipients: null, line: null, liveLine: null, reason: config.reason, cap: null };
+  if (config.mode === "live") {
+    return { audience: { target: "live" }, recipients: null, line: null, liveLine: liveLineFor(config.accessToken), preview: false, cap: config.cap };
+  }
+  return { audience: { target: "test", recipients: config.recipients }, recipients: config.recipients, line: lineFor(config.accessToken), liveLine: null, preview: false, cap: config.cap };
+}
+
+/** 今月の LINE の送信数の確認（配信のモードと別。トークンがあれば読み取りだけを行う）。プレビューは架空 */
+export function usageSource(adminMode: "preview" | "supabase", env: Env = process.env): { getQuota(): Promise<QuotaResult>; cap: number | null; capInvalid: boolean } | null {
+  const cap = parseMonthlyCap(env.LINE_MONTHLY_MESSAGE_CAP);
+  if (adminMode === "preview") return { getQuota: previewLine().getQuota, cap: cap.ok ? cap.cap : null, capInvalid: !cap.ok };
+  const token = env.LINE_CHANNEL_ACCESS_TOKEN?.trim();
+  if (!token) return null;
+  return { getQuota: () => getMessageQuota({ accessToken: token, timeoutMs: QUOTA_TIMEOUT_MS }), cap: cap.ok ? cap.cap : null, capInvalid: !cap.ok };
 }
 
 export const BROADCAST_OFF_LABELS: Record<BroadcastOffReason, string> = {
@@ -100,6 +205,8 @@ export const BROADCAST_OFF_LABELS: Record<BroadcastOffReason, string> = {
   missing_recipients: "試験の宛先が設定されていないため、停止中です。",
   invalid_recipients: "試験の宛先の設定が正しくないため、停止中です。",
   missing_token: "LINE の設定が足りないため、停止中です。",
+  missing_cap: "友だち全員への配信には、月の送信数の上限（予算）の設定が必要なため、停止中です。",
+  invalid_cap: "月の送信数の上限（予算）の設定が正しくないため、停止中です。",
 };
 
 /** 送信を始めてから、処理が止まったとみなすまでの時間（DB の admin_broadcast_resolve と同じ 5 分） */
@@ -171,6 +278,7 @@ export type SendOutcome =
   | "mismatch" // 宛先が下書きと違う（人数・組）
   | "quota" // 残りの通数が足りない
   | "quota_unknown" // 残りの通数を確かめられない
+  | "audience_unknown" // 友だちの数（全員への配信の通数の見込み）を確かめられない
   | `error_${RepoError}`;
 
 /**
@@ -205,8 +313,13 @@ export async function sendBroadcast(params: {
   line: BroadcastLine | null;
   id: number;
   confirm: FormDataEntryValue | null;
+  /** 友だち全員への配信の通信（live の設定のときだけ）。試験の配信（line）とは別 */
+  liveLine?: LiveLine | null;
+  /** 月の送信数の上限（予算）。null・省略はアプリ側の上限なし（live では必須） */
+  cap?: number | null;
 }): Promise<SendOutcome> {
-  const { repo, recipients, line, id, confirm } = params;
+  const { repo, recipients, line, id, confirm, cap = null } = params;
+  if (params.liveLine) return sendLive({ repo, liveLine: params.liveLine, id, confirm, cap });
   // 配信の停止中・設定の誤り：DB・LINE に触れる前に止める
   if (!recipients || !line || recipients.length < 1 || recipients.length > MAX_BROADCAST_RECIPIENTS) return "off";
   if (typeof confirm !== "string" || confirm.trim() !== CONFIRM_WORD) return "confirm";
@@ -216,11 +329,13 @@ export async function sendBroadcast(params: {
     const item = await repo.getBroadcast(id);
     if (!item.ok) return `error_${item.error}`;
     if (item.data.status !== "draft") return "not_draft";
+    if (item.data.target !== "test") return "mismatch";
     if (item.data.recipient_count !== recipients.length || item.data.recipients_sha256 !== fingerprint) return "mismatch";
     const quota = await line.getQuota();
     if (!quota.ok) return "quota_unknown";
-    if (quota.limit !== null && quota.limit - quota.used < recipients.length) return "quota";
-    const b = await repo.beginBroadcast(id, recipients.length, fingerprint, { limit: quota.limit, used: quota.used });
+    const limit = effectiveLimit(quota.limit, cap);
+    if (limit !== null && limit - quota.used < recipients.length) return "quota";
+    const b = await repo.beginBroadcast(id, recipients.length, fingerprint, { limit, used: quota.used });
     if (!b.ok) return `error_${b.error}`;
     if (b.data.result !== "ok") return b.data.result === "not_found" ? "error_not_found" : b.data.result;
     begin = { body: b.data.body, retryKey: b.data.retryKey };
@@ -236,6 +351,48 @@ export async function sendBroadcast(params: {
     httpStatus = r.status ?? null;
   } catch {
     result = "unknown"; // 送信の途中の例外は、届いたか分からないとして扱う（成功にはしない）
+  }
+  if (!(await recordResult(repo, id, begin.retryKey, result, httpStatus))) return `unrecorded_${result}`;
+  return result;
+}
+
+/**
+ * 友だち全員への配信（live）。どこかで止まれば LINE には送らない：
+ * 予算の上限の設定 → 確認の言葉（全員用） → 下書きの状態・送り先（全員の目印） → 友だちの数 → 残りの通数（LINE と予算の小さい方）
+ * → DB で送信の開始（1 回だけ。DB でも残りを再確認）→ broadcast → 結果の記録（自動の再送はしない）
+ */
+async function sendLive(params: { repo: AdminRepo; liveLine: LiveLine; id: number; confirm: FormDataEntryValue | null; cap: number | null }): Promise<SendOutcome> {
+  const { repo, liveLine, id, confirm, cap } = params;
+  if (cap === null) return "off";
+  if (typeof confirm !== "string" || confirm.trim() !== CONFIRM_WORD_LIVE) return "confirm";
+  let begin: { body: string; retryKey: string };
+  try {
+    const item = await repo.getBroadcast(id);
+    if (!item.ok) return `error_${item.error}`;
+    if (item.data.status !== "draft") return "not_draft";
+    if (item.data.target !== "live" || item.data.recipients_sha256 !== LIVE_AUDIENCE_SHA256) return "mismatch";
+    const followers = await liveLine.getFollowers();
+    const required = followers.ok ? liveRequiredCount(followers.followers) : null;
+    if (required === null) return "audience_unknown";
+    const quota = await liveLine.getQuota();
+    if (!quota.ok) return "quota_unknown";
+    const limit = effectiveLimit(quota.limit, cap);
+    if (limit === null || limit - quota.used < required) return "quota";
+    const b = await repo.beginBroadcast(id, required, LIVE_AUDIENCE_SHA256, { limit, used: quota.used });
+    if (!b.ok) return `error_${b.error}`;
+    if (b.data.result !== "ok") return b.data.result === "not_found" ? "error_not_found" : b.data.result;
+    begin = { body: b.data.body, retryKey: b.data.retryKey };
+  } catch {
+    return "error_failed";
+  }
+  let result: "sent" | "failed" | "unknown";
+  let httpStatus: number | null = null;
+  try {
+    const r = await liveLine.broadcastAll(begin.body, begin.retryKey);
+    result = r.result === "sent" ? "sent" : r.result === "rejected" ? "failed" : "unknown";
+    httpStatus = r.status ?? null;
+  } catch {
+    result = "unknown";
   }
   if (!(await recordResult(repo, id, begin.retryKey, result, httpStatus))) return `unrecorded_${result}`;
   return result;

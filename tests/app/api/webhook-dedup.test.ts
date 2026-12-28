@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as handler } from "@/app/api/webhook/route";
 import { afterControl, runAfter, settled } from "../../after-harness";
 import { FakeSupabase, installFetchRouter, setSupabaseEnv } from "../../fake-supabase";
-import { capturedLogs, logsOf, okResponse, setLineEnv, sign, stickerEvent, textEvent, webhookBody, webhookRequest } from "../../helpers";
+import { capturedLogs, logsOf, okResponse, setLineEnv, sign, textEvent, unsupportedMessageEvent, webhookBody, webhookRequest } from "../../helpers";
 
 const POST = settled(handler);
 
@@ -53,8 +53,8 @@ describe("重複受信・同時受信・再送", () => {
     expect(logsOf("event.claim").filter((l) => l.claimResult === "duplicate_succeeded")).toHaveLength(5);
   });
 
-  it("返信対象以外（スタンプ）と混在：スタンプは DB を使わない", async () => {
-    const res = await POST(webhookRequest(webhookBody([stickerEvent(), textEvent("ダミー本文-mixed")])));
+  it("返信対象以外（未知の種別）と混在：返信対象以外は DB を使わない", async () => {
+    const res = await POST(webhookRequest(webhookBody([unsupportedMessageEvent(), textEvent("ダミー本文-mixed")])));
     expect(res.status).toBe(200);
     expect(db.callsOf("claim_event")).toHaveLength(1);
     expect(lineFetch).toHaveBeenCalledTimes(1);
@@ -104,7 +104,7 @@ describe("HTTP ステータス", () => {
   it("Supabase の設定がなくても、返信対象がなければ 200（LINE の検証用 events: [] を含む）", async () => {
     vi.stubEnv("SUPABASE_URL", "");
     expect((await POST(webhookRequest(webhookBody([])))).status).toBe(200);
-    expect((await POST(webhookRequest(webhookBody([stickerEvent()])))).status).toBe(200);
+    expect((await POST(webhookRequest(webhookBody([unsupportedMessageEvent()])))).status).toBe(200);
   });
 
   it("署名が不正なら 401 で、DB を呼ばない", async () => {

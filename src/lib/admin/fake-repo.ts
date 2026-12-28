@@ -87,6 +87,8 @@ const MENU_CONTENT = ["name", "price_yen", "price_note", "duration_min", "condit
 const changed = <T extends object>(a: T, b: Partial<T>, keys: readonly (keyof T)[]) =>
   keys.some((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k] ?? null));
 
+/** 全員への配信専用の識別値（DB のマイグレーション・src/lib/admin/broadcast.ts の LIVE_AUDIENCE_SHA256 と同じ） */
+const LIVE_SHA256 = "37c8f8677898ebeda0f0955e2d8a8bf4cc09a5e2f40aba797b48b85d1a467f2b";
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** DB と同じく、retry key は画面に返さない */
@@ -194,25 +196,30 @@ export function createFakeRepo(store: FakeStore, isAdmin: () => boolean): AdminR
       const b = store.broadcasts.find((x) => x.id === id);
       return b ? ok(publicBroadcast(b)) : fail("not_found");
     }),
-    createBroadcast: (body, recipientCount, recipientsSha256) => guard(() => {
+    createBroadcast: (body, recipientCount, recipientsSha256, target = "test") => guard(() => {
       const n = [...body].length;
-      if (n < 1 || n > 500 || body !== body.trim() || !Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > 5 || !SHA256_HEX.test(recipientsSha256)) return fail("invalid");
+      const maxCount = target === "live" ? 1_000_000 : 5;
+      if (n < 1 || n > 500 || body !== body.trim() || !Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > maxCount || !SHA256_HEX.test(recipientsSha256)) return fail("invalid");
+      // 全員への配信専用の識別値は live だけ（DB の制約と同じ）
+      if ((target === "live") !== (recipientsSha256 === LIVE_SHA256)) return fail("invalid");
       const id = store.nextId++;
       store.broadcasts.push({
-        id, body, target: "test", recipient_count: recipientCount, recipients_sha256: recipientsSha256, status: "draft", quota_limit: null, quota_used: null, http_status: null,
+        id, body, target, recipient_count: recipientCount, recipients_sha256: recipientsSha256, status: "draft", quota_limit: null, quota_used: null, http_status: null,
         resolved_manually: false, created_at: now(), sending_at: null, finished_at: null, retryKey: randomUUID(),
       });
       return ok({ id });
     }),
     beginBroadcast: (id, recipientCount, recipientsSha256, quota) => guard(() => {
-      if (!Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > 5 || !SHA256_HEX.test(recipientsSha256) || (quota.limit !== null && quota.limit < 0) || quota.used < 0) return fail("invalid");
+      if (!Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > 1_000_000 || !SHA256_HEX.test(recipientsSha256) || (quota.limit !== null && quota.limit < 0) || quota.used < 0) return fail("invalid");
       const b = store.broadcasts.find((x) => x.id === id);
       if (!b) return ok({ result: "not_found" as const });
       if (b.status !== "draft") return ok({ result: "not_draft" as const });
+      if (b.target === "live" && (quota.limit === null || quota.limit < 1)) return fail("invalid");
       if (store.broadcasts.some((x) => x.status === "sending" || x.status === "unknown")) return ok({ result: "busy" as const });
-      if (b.recipient_count !== recipientCount || b.recipients_sha256 !== recipientsSha256) return ok({ result: "mismatch" as const });
-      if (quota.limit !== null && quota.limit - quota.used < b.recipient_count) return ok({ result: "quota" as const });
-      Object.assign(b, { status: "sending", sending_at: now(), quota_limit: quota.limit, quota_used: quota.limit === null ? null : quota.used });
+      // test：人数と指紋が下書きと同じ。live：指紋（全員の目印）が同じで、通数は送信時の見込み
+      if (b.recipients_sha256 !== recipientsSha256 || (b.target === "test" && b.recipient_count !== recipientCount)) return ok({ result: "mismatch" as const });
+      if (quota.limit !== null && quota.limit - quota.used < recipientCount) return ok({ result: "quota" as const });
+      Object.assign(b, { status: "sending", sending_at: now(), recipient_count: recipientCount, quota_limit: quota.limit, quota_used: quota.limit === null ? null : quota.used });
       return ok({ result: "ok" as const, retryKey: b.retryKey, body: b.body, recipientCount: b.recipient_count });
     }),
     finishBroadcast: (id, retryKey, result, httpStatus) => guard(() => {
